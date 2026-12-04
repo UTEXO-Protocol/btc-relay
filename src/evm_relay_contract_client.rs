@@ -242,7 +242,7 @@ impl EvmTransport for HttpEvmTransport {
                                 .map(|reward| reward.to::<u128>())
                                 .collect();
                             let (est_max_fee, est_priority_fee) =
-                                eip1559_default_fees(base_fee, rewards);
+                                eip1559_default_fees(base_fee, rewards)?;
                             let max_fee = max_fee.unwrap_or(est_max_fee);
                             // Only a configured tip is capped at the max fee.
                             let priority_fee =
@@ -287,7 +287,9 @@ impl EvmTransport for HttpEvmTransport {
 }
 
 /// Default EIP-1559 estimate of ethers 2.0.14. Returns `(max fee, priority fee)` in wei.
-fn eip1559_default_fees(base_fee: u128, rewards: Vec<u128>) -> (u128, u128) {
+/// The inputs come from the RPC, so a value that overflows is an error, not a wrapped fee.
+fn eip1559_default_fees(base_fee: u128, rewards: Vec<u128>) -> Result<(u128, u128)> {
+    let overflow = || anyhow::anyhow!("EIP-1559 fee estimate overflows u128");
     const DEFAULT_PRIORITY_FEE: u128 = 3_000_000_000;
     let priority_fee = if base_fee < 100_000_000_000 {
         DEFAULT_PRIORITY_FEE
@@ -297,8 +299,13 @@ fn eip1559_default_fees(base_fee: u128, rewards: Vec<u128>) -> (u128, u128) {
         rewards.sort();
         let changes: Vec<u128> = rewards
             .windows(2)
-            .map(|pair| (pair[1] - pair[0]) * 100 / pair[0])
-            .collect();
+            .map(|pair| {
+                (pair[1] - pair[0])
+                    .checked_mul(100)
+                    .map(|change| change / pair[0])
+                    .ok_or_else(overflow)
+            })
+            .collect::<Result<_>>()?;
         let mut values = &rewards[..];
         if let Some(max_change) = changes.iter().max() {
             let index = changes
@@ -312,21 +319,22 @@ fn eip1559_default_fees(base_fee: u128, rewards: Vec<u128>) -> (u128, u128) {
         let estimate = values.get(values.len() / 2).copied().unwrap_or(0);
         estimate.max(DEFAULT_PRIORITY_FEE)
     };
-    let surged = if base_fee <= 40_000_000_000 {
-        base_fee * 2
+    let (numerator, denominator) = if base_fee <= 40_000_000_000 {
+        (2, 1)
     } else if base_fee <= 100_000_000_000 {
-        base_fee * 16 / 10
+        (16, 10)
     } else if base_fee <= 200_000_000_000 {
-        base_fee * 14 / 10
+        (14, 10)
     } else {
-        base_fee * 12 / 10
+        (12, 10)
     };
+    let surged = base_fee.checked_mul(numerator).ok_or_else(overflow)? / denominator;
     let max_fee = if priority_fee > surged {
-        priority_fee + surged
+        priority_fee.checked_add(surged).ok_or_else(overflow)?
     } else {
         surged
     };
-    (max_fee, priority_fee)
+    Ok((max_fee, priority_fee))
 }
 
 #[allow(dead_code)]
@@ -1090,25 +1098,36 @@ mod tests {
         const GWEI: u128 = 1_000_000_000;
         // Base fee below 100 gwei: default tip, surged base fee.
         assert_eq!(
-            eip1559_default_fees(100 * GWEI - 1, vec![]),
+            eip1559_default_fees(100 * GWEI - 1, vec![]).unwrap(),
             (159_999_999_998, 3 * GWEI)
         );
         // Base fee above 100 gwei: median reward.
         assert_eq!(
-            eip1559_default_fees(100 * GWEI + 1, vec![100 * GWEI, 105 * GWEI, 102 * GWEI]),
+            eip1559_default_fees(100 * GWEI + 1, vec![100 * GWEI, 105 * GWEI, 102 * GWEI]).unwrap(),
             (140_000_000_001, 102 * GWEI)
         );
         // Rewards above u32 do not overflow.
         let large = u128::from(u32::MAX) + 1;
         assert_eq!(
-            eip1559_default_fees(200 * GWEI + 1, vec![large, large]),
+            eip1559_default_fees(200 * GWEI + 1, vec![large, large]).unwrap(),
             (240_000_000_001, large)
         );
         // A jump of 200% in the upper half drops the lower rewards.
         assert_eq!(
-            eip1559_default_fees(100 * GWEI, vec![GWEI, GWEI, GWEI, 4 * GWEI, 4 * GWEI]),
+            eip1559_default_fees(100 * GWEI, vec![GWEI, GWEI, GWEI, 4 * GWEI, 4 * GWEI]).unwrap(),
             (160 * GWEI, 4 * GWEI)
         );
+    }
+
+    #[test]
+    fn fee_estimate_overflow_is_an_error() {
+        const GWEI: u128 = 1_000_000_000;
+        // The surge of a base fee near u128::MAX.
+        assert!(eip1559_default_fees(u128::MAX, vec![]).is_err());
+        // The change of two rewards whose difference times 100 overflows.
+        assert!(eip1559_default_fees(100 * GWEI, vec![1, u128::MAX / 2]).is_err());
+        // The sum of a priority fee above the surged base fee.
+        assert!(eip1559_default_fees(100 * GWEI + 1, vec![u128::MAX - GWEI]).is_err());
     }
 
     #[test]
