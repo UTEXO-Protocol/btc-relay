@@ -3,17 +3,15 @@
 
 //! HTTP/JSON-RPC client for the **on-chain BTCRelay contract** (reads via `eth_call`, writes via signed txs).
 //!
-//! Implementation detail: encode relay ABI, sign and send with `alloy`, poll receipts with bare JSON-RPC.
+//! Encode the relay ABI with `alloy-sol-types`, sign with `k256`, send every call as bare JSON-RPC.
 //! Main sync uses `submitMainBlockheaders`; a Bitcoin reorg uses `submitShortForkBlockheaders` or `submitForkBlockheaders`.
 
-use alloy::consensus::{SignableTransaction, TxEnvelope, TypedTransaction};
-use alloy::eips::eip2718::Encodable2718;
-use alloy::network::TxSignerSync;
-use alloy::primitives::{Address, TxKind, U128, U256 as AlloyU256, U64};
-use alloy::providers::{Provider, ProviderBuilder};
-use alloy::rpc::types::TransactionRequest;
-use alloy::signers::local::PrivateKeySigner;
+use alloy_consensus::{SignableTransaction, TxEip1559, TxLegacy, TypedTransaction};
+use alloy_eips::eip2718::Encodable2718;
+use alloy_primitives::{hex, Address, Signature, TxKind, B256, U128, U256 as AlloyU256, U64};
+use alloy_sol_types::{sol, SolCall};
 use anyhow::{Context, Result};
+use k256::ecdsa::SigningKey;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -21,11 +19,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
-use alloy::sol;
-use alloy::sol_types::SolCall;
-
 use crate::configs::AppConfig;
 use crate::interfaces::BtcRelaySubmitter;
+use crate::json_rpc::RpcNode;
 use crate::metrics;
 
 /// `0x` + 64 hex nibbles = 32-byte keccak tx hash. Anything else is not a real `eth_sendRawTransaction` return.
@@ -144,146 +140,149 @@ impl EvmTransport for HttpEvmTransport {
     }
 
     fn send_transaction(&self, request: SendTxRequest) -> Result<String> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("failed to initialize tokio runtime for evm tx send")?;
+        let url = request
+            .rpc_url
+            .parse::<reqwest::Url>()
+            .context("failed to create EVM provider")?;
+        let mut node = RpcNode::new(url);
+        let key = signing_key(&request.private_key)?;
+        let to = request
+            .relay_contract_address
+            .parse::<Address>()
+            .context("invalid RELAY_CONTRACT_ADDRESS")?;
+        let (max_fee, priority_fee) = request.fee_caps_wei();
 
-        runtime.block_on(async move {
-            let url = request
-                .rpc_url
-                .parse()
-                .context("failed to create EVM provider")?;
-            let provider = ProviderBuilder::new()
-                .disable_recommended_fillers()
-                .connect_http(url);
-            let signer = request
-                .private_key
-                .parse::<PrivateKeySigner>()
-                .context("invalid RELAYER_PRIVATE_KEY format")?;
-            let to = request
-                .relay_contract_address
-                .parse::<Address>()
-                .context("invalid RELAY_CONTRACT_ADDRESS")?;
-            let (max_fee, priority_fee) = request.fee_caps_wei();
+        #[derive(Debug, Deserialize)]
+        struct LatestBlock {
+            #[serde(rename = "baseFeePerGas")]
+            base_fee_per_gas: Option<U128>,
+        }
+        #[derive(Debug, Deserialize)]
+        struct FeeHistory {
+            #[serde(default)]
+            reward: Vec<Vec<U128>>,
+        }
 
-            #[derive(Debug, Deserialize)]
-            struct LatestBlock {
-                #[serde(rename = "baseFeePerGas")]
-                base_fee_per_gas: Option<U128>,
-            }
-            #[derive(Debug, Deserialize)]
-            struct FeeHistory {
-                #[serde(default)]
-                reward: Vec<Vec<U128>>,
-            }
+        let send = || -> Result<String> {
+            let from = format!("{:#x}", signer_address(&key));
+            let nonce = node
+                .request::<U64>("eth_getTransactionCount", json!([from, "latest"]))?
+                .to::<u64>();
+            let mut call = json!({
+                "from": from,
+                "to": format!("{to:#x}"),
+                "nonce": format!("{nonce:#x}"),
+                "data": bytes_to_prefixed_hex(&request.calldata),
+            });
 
-            // The RPC calls, their params and the fee rules are those of ethers 2.0.14.
-            let send = async move {
-                let from = format!("{:#x}", signer.address());
-                let nonce = provider
-                    .raw_request::<_, U64>("eth_getTransactionCount".into(), (&from, "latest"))
-                    .await?
-                    .to::<u64>();
-                let mut call = json!({
-                    "from": from,
-                    "to": format!("{to:#x}"),
-                    "nonce": format!("{nonce:#x}"),
-                    "data": bytes_to_prefixed_hex(&request.calldata),
-                });
-
-                let (fee, priority_fee) = if LEGACY_CHAIN_IDS.contains(&request.chain_id) {
-                    let gas_price = match max_fee {
-                        Some(fee) => fee,
-                        None => provider
-                            .raw_request::<_, U128>("eth_gasPrice".into(), ())
-                            .await?
-                            .to::<u128>(),
-                    };
-                    call["gasPrice"] = json!(format!("{gas_price:#x}"));
-                    call["type"] = json!("0x00");
-                    (gas_price, None)
-                } else {
-                    let (max_fee, priority_fee) = match (max_fee, priority_fee) {
-                        (Some(max_fee), Some(priority_fee)) => (max_fee, priority_fee),
-                        _ => {
-                            let base_fee = provider
-                                .raw_request::<_, Option<LatestBlock>>(
-                                    "eth_getBlockByNumber".into(),
-                                    ("latest", false),
-                                )
-                                .await?
-                                .context("Latest block not found")?
-                                .base_fee_per_gas
-                                .context("EIP-1559 not activated")?
-                                .to::<u128>();
-                            // Old nodes take the block count as an integer.
-                            let percentiles = [5.0_f64];
-                            let history = match provider
-                                .raw_request::<_, FeeHistory>(
-                                    "eth_feeHistory".into(),
-                                    ("0xa", "latest", percentiles),
-                                )
-                                .await
-                            {
-                                Ok(history) => history,
-                                Err(err) => provider
-                                    .raw_request::<_, FeeHistory>(
-                                        "eth_feeHistory".into(),
-                                        (10, "latest", percentiles),
-                                    )
-                                    .await
-                                    .map_err(|_| err)?,
-                            };
-                            let rewards = history
-                                .reward
-                                .iter()
-                                .filter_map(|block| block.first())
-                                .map(|reward| reward.to::<u128>())
-                                .collect();
-                            let (est_max_fee, est_priority_fee) =
-                                eip1559_default_fees(base_fee, rewards)?;
-                            let max_fee = max_fee.unwrap_or(est_max_fee);
-                            // Only a configured tip is capped at the max fee.
-                            let priority_fee =
-                                priority_fee.map_or(est_priority_fee, |fee| fee.min(max_fee));
-                            (max_fee, priority_fee)
-                        }
-                    };
-                    call["accessList"] = json!([]);
-                    call["maxFeePerGas"] = json!(format!("{max_fee:#x}"));
-                    call["maxPriorityFeePerGas"] = json!(format!("{priority_fee:#x}"));
-                    call["type"] = json!("0x02");
-                    (max_fee, Some(priority_fee))
+            let (fee, priority_fee) = if LEGACY_CHAIN_IDS.contains(&request.chain_id) {
+                let gas_price = match max_fee {
+                    Some(fee) => fee,
+                    None => node
+                        .request::<U128>("eth_gasPrice", Value::Null)?
+                        .to::<u128>(),
                 };
-
-                // No block tag: some nodes reject it.
-                let gas_limit = provider
-                    .raw_request::<_, U64>("eth_estimateGas".into(), (call,))
-                    .await?
-                    .to::<u64>();
-
-                let mut tx: TypedTransaction = TransactionRequest {
-                    chain_id: Some(request.chain_id),
-                    nonce: Some(nonce),
-                    gas: Some(gas_limit),
-                    to: Some(TxKind::Call(to)),
-                    input: request.calldata.into(),
-                    gas_price: priority_fee.is_none().then_some(fee),
-                    max_fee_per_gas: priority_fee.is_some().then_some(fee),
-                    max_priority_fee_per_gas: priority_fee,
-                    ..Default::default()
-                }
-                .build_consensus_tx()
-                .map_err(|err| anyhow::anyhow!("failed to build transaction: {}", err.error))?;
-                let signature = signer.sign_transaction_sync(&mut tx)?;
-                let raw = TxEnvelope::from(tx.into_signed(signature)).encoded_2718();
-                let pending = provider.send_raw_transaction(&raw).await?;
-                Ok::<String, anyhow::Error>(format!("{:#x}", pending.tx_hash()))
+                call["gasPrice"] = json!(format!("{gas_price:#x}"));
+                call["type"] = json!("0x00");
+                (gas_price, None)
+            } else {
+                let (max_fee, priority_fee) = match (max_fee, priority_fee) {
+                    (Some(max_fee), Some(priority_fee)) => (max_fee, priority_fee),
+                    _ => {
+                        let base_fee = node
+                            .request::<Option<LatestBlock>>(
+                                "eth_getBlockByNumber",
+                                json!(["latest", false]),
+                            )?
+                            .context("Latest block not found")?
+                            .base_fee_per_gas
+                            .context("EIP-1559 not activated")?
+                            .to::<u128>();
+                        // Old nodes take the block count as an integer.
+                        let history = match node.request::<FeeHistory>(
+                            "eth_feeHistory",
+                            json!(["0xa", "latest", [5.0_f64]]),
+                        ) {
+                            Ok(history) => history,
+                            Err(err) => node
+                                .request::<FeeHistory>(
+                                    "eth_feeHistory",
+                                    json!([10, "latest", [5.0_f64]]),
+                                )
+                                .map_err(|_| err)?,
+                        };
+                        let rewards = history
+                            .reward
+                            .iter()
+                            .filter_map(|block| block.first())
+                            .map(|reward| reward.to::<u128>())
+                            .collect();
+                        let (est_max_fee, est_priority_fee) =
+                            eip1559_default_fees(base_fee, rewards)?;
+                        let max_fee = max_fee.unwrap_or(est_max_fee);
+                        // Only a configured tip is capped at the max fee.
+                        let priority_fee =
+                            priority_fee.map_or(est_priority_fee, |fee| fee.min(max_fee));
+                        (max_fee, priority_fee)
+                    }
+                };
+                call["accessList"] = json!([]);
+                call["maxFeePerGas"] = json!(format!("{max_fee:#x}"));
+                call["maxPriorityFeePerGas"] = json!(format!("{priority_fee:#x}"));
+                call["type"] = json!("0x02");
+                (max_fee, Some(priority_fee))
             };
-            send.await.context("eth_sendRawTransaction failed")
-        })
+
+            // No block tag: some nodes reject it.
+            let gas_limit = node
+                .request::<U64>("eth_estimateGas", json!([call]))?
+                .to::<u64>();
+
+            let input = request.calldata.into();
+            let tx: TypedTransaction = match priority_fee {
+                None => TxLegacy {
+                    chain_id: Some(request.chain_id),
+                    nonce,
+                    gas_price: fee,
+                    gas_limit,
+                    to: TxKind::Call(to),
+                    value: AlloyU256::ZERO,
+                    input,
+                }
+                .into(),
+                Some(priority_fee) => TxEip1559 {
+                    chain_id: request.chain_id,
+                    nonce,
+                    gas_limit,
+                    max_fee_per_gas: fee,
+                    max_priority_fee_per_gas: priority_fee,
+                    to: TxKind::Call(to),
+                    value: AlloyU256::ZERO,
+                    access_list: Default::default(),
+                    input,
+                }
+                .into(),
+            };
+            let (sig, recid) = key.sign_prehash_recoverable(tx.signature_hash().as_slice());
+            let signature = Signature::from_bytes_and_parity(&sig.to_bytes(), recid.is_y_odd());
+            let raw = tx.into_envelope(signature).encoded_2718();
+            let hash: B256 = node.request(
+                "eth_sendRawTransaction",
+                json!([hex::encode_prefixed(&raw)]),
+            )?;
+            Ok(format!("{hash:#x}"))
+        };
+        send().context("eth_sendRawTransaction failed")
     }
+}
+
+fn signing_key(key: &str) -> Result<SigningKey> {
+    let bytes = hex::decode_to_array::<_, 32>(key).context("invalid RELAYER_PRIVATE_KEY format")?;
+    SigningKey::from_slice(&bytes).context("invalid RELAYER_PRIVATE_KEY format")
+}
+
+fn signer_address(key: &SigningKey) -> Address {
+    Address::from_raw_public_key(&key.verifying_key().to_sec1_point(false).as_bytes()[1..])
 }
 
 /// Default EIP-1559 estimate of ethers 2.0.14. Returns `(max fee, priority fee)` in wei.
@@ -381,7 +380,6 @@ impl EvmRelayContractClient {
         Ok(out)
     }
 
-    /// Spawn a one-off current-thread tokio runtime because the rest of the daemon is sync. Not pretty; works.
     fn send_tx(&self, calldata: &[u8]) -> Result<String> {
         if calldata.is_empty() {
             anyhow::bail!("cannot send header submission tx with empty calldata");
@@ -634,11 +632,10 @@ impl EvmRelayContractClient {
 
     /// Relayer EOA derived from `RELAYER_PRIVATE_KEY` (used for tx signing and balance checks).
     pub fn relayer_wallet_address(&self) -> Result<String> {
-        let signer = self
-            .relayer_private_key
-            .parse::<PrivateKeySigner>()
-            .context("invalid RELAYER_PRIVATE_KEY format")?;
-        Ok(format!("{:#x}", signer.address()))
+        Ok(format!(
+            "{:#x}",
+            signer_address(&signing_key(&self.relayer_private_key)?)
+        ))
     }
 
     /// Current relayer wallet balance in wei (`eth_getBalance` at `latest`).
@@ -701,7 +698,7 @@ impl BtcRelaySubmitter for EvmRelayContractClient {
     /// bytes32 as `0x…` hex — startup uses tip height to prove reads work.
     fn relay_commit_hash(&self, height: u64) -> Result<String> {
         let call = IBtcRelayView::getCommitHashCall {
-            height: AlloyU256::try_from(height)?,
+            height: AlloyU256::from(height),
         };
         let raw = self
             .evm_call_latest(&self.relay_contract_address, &call.abi_encode())
@@ -776,7 +773,9 @@ fn parse_hex_quantity_u256(value: &str) -> Result<AlloyU256> {
     if raw.is_empty() {
         return Ok(AlloyU256::from(0_u8));
     }
-    AlloyU256::from_str_radix(raw, 16).context("failed to parse hex quantity as u256")
+    AlloyU256::from_str_radix(raw, 16)
+        .map_err(anyhow::Error::msg)
+        .context("failed to parse hex quantity as u256")
 }
 
 /// Single ASCII hex digit → 0..15. Garbage in → `None`.
@@ -815,9 +814,9 @@ fn hex_prefixed_to_bytes(value: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::sync_engine::{classify_retry_decision, RetryDecision};
-    use alloy::consensus::{Transaction as _, TxEnvelope};
-    use alloy::eips::eip2718::Decodable2718;
-    use alloy::primitives::keccak256;
+    use alloy_consensus::{Transaction as _, TxEnvelope};
+    use alloy_eips::eip2718::Decodable2718;
+    use alloy_primitives::keccak256;
     use std::sync::Mutex;
 
     #[test]
@@ -925,7 +924,7 @@ mod tests {
     /// Local JSON-RPC server. It records each `(method, params)` and answers with `handler`.
     struct RpcStub {
         url: String,
-        log: Arc<Mutex<Vec<(String, Value)>>>,
+        bodies: Arc<Mutex<Vec<String>>>,
         server: Arc<tiny_http::Server>,
         thread: Option<thread::JoinHandle<()>>,
     }
@@ -934,20 +933,17 @@ mod tests {
         fn start(handler: impl Fn(&str, &Value) -> StubAnswer + Send + 'static) -> Self {
             let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").expect("bind rpc stub"));
             let port = server.server_addr().to_ip().expect("stub address").port();
-            let log = Arc::new(Mutex::new(Vec::new()));
-            let (srv, calls) = (server.clone(), log.clone());
+            let bodies = Arc::new(Mutex::new(Vec::new()));
+            let (srv, raw) = (server.clone(), bodies.clone());
             let thread = thread::spawn(move || {
                 for mut request in srv.incoming_requests() {
                     let mut body = String::new();
                     std::io::Read::read_to_string(request.as_reader(), &mut body)
                         .expect("read stub request");
+                    raw.lock().expect("stub bodies").push(body.clone());
                     let call: Value = serde_json::from_str(&body).expect("stub request json");
                     let method = call["method"].as_str().unwrap_or_default().to_string();
                     let params = call["params"].clone();
-                    calls
-                        .lock()
-                        .expect("stub log")
-                        .push((method.clone(), params.clone()));
                     let mut reply = json!({"jsonrpc": "2.0", "id": call["id"]});
                     match handler(&method, &params) {
                         Ok(result) => reply["result"] = result,
@@ -965,14 +961,27 @@ mod tests {
             });
             Self {
                 url: format!("http://127.0.0.1:{port}"),
-                log,
+                bodies,
                 server,
                 thread: Some(thread),
             }
         }
 
         fn calls(&self) -> Vec<(String, Value)> {
-            self.log.lock().expect("stub log").clone()
+            self.bodies()
+                .iter()
+                .map(|body| {
+                    let call: Value = serde_json::from_str(body).expect("stub request json");
+                    (
+                        call["method"].as_str().unwrap().into(),
+                        call["params"].clone(),
+                    )
+                })
+                .collect()
+        }
+
+        fn bodies(&self) -> Vec<String> {
+            self.bodies.lock().expect("stub bodies").clone()
         }
 
         fn raw_txs(&self) -> Vec<String> {
@@ -1091,6 +1100,14 @@ mod tests {
             .collect();
         assert_eq!(estimated, expected);
         assert_eq!(sent, expected);
+        assert_eq!(
+            stub.raw_txs(),
+            [
+                "0x02f90113827a690784b2d05e0085012a05f200831e848094111111111111111111111111111111111111111180b8a45953323700000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000050111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111100000000000000000000000000000000c001a0ee8ecd0b6451885b1e38d0ed13b2975a5b4b09b4995a5f8aebe851780e6fac9ba044d967c405ed6da64f457867bf7f0703c3af28fdeafb31bbf649e91b3dcc2780",
+                "0x02f90113827a690784b2d05e0085012a05f200831e848094111111111111111111111111111111111111111180b8a498c650d500000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000000000050111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111100000000000000000000000000000000c080a0f936fd2f86ed1ba22f41175bf9b9878a6b31165285e563c1d4a4eae6efdef05aa059effd6f9c17bb4f5696015985c51f44dc01df8aab385f5142e028b0d1a883a1",
+                "0x02f90133827a690784b2d05e0085012a05f200831e848094111111111111111111111111111111111111111180b8c42bb52aad000000000000000000000000000000000000000000000000000000000000000700000000000000000000000000000000000000000000000000000000000000400000000000000000000000000000000000000000000000000000000000000050111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111100000000000000000000000000000000c001a0dfdca1c917f2fc0087d1fc4b2dbb8dbf7268cfafaa6f574ac902cb0b806ec1b1a005899b9528ad059cf4518c01184fa1e994811b10304836a35699e4b635c71325",
+            ]
+        );
     }
 
     #[test]
@@ -1299,10 +1316,38 @@ mod tests {
             }
             node_answer(method, params)
         });
-        let closed_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .expect("free port")
-            .port();
+        // Both fee history calls fail: the first error is the one returned.
+        let history_fails =
+            RpcStub::start(
+                |method: &str, params: &Value| match (method, params[0].as_str()) {
+                    ("eth_feeHistory", Some("0xa")) => {
+                        Err(json!({"code": 429, "message": "rate limited"}))
+                    }
+                    ("eth_feeHistory", _) => {
+                        Err(json!({"code": -32602, "message": "invalid argument 0"}))
+                    }
+                    _ => node_answer(method, params),
+                },
+            );
+        let block_answer = |block: Value| {
+            move |method: &str, params: &Value| match method {
+                "eth_getBlockByNumber" => Ok(block.clone()),
+                _ => node_answer(method, params),
+            }
+        };
+        let no_block = RpcStub::start(block_answer(Value::Null));
+        let no_base_fee = RpcStub::start(block_answer(json!({"number": "0x10"})));
+        // Nothing can listen on port 0, so the connection is always refused.
+        let closed = HttpEvmTransport
+            .send_transaction(stub_send_request("http://127.0.0.1:0", 421614, None, None))
+            .expect_err("closed port must fail");
+        let closed_prefix = "eth_sendRawTransaction failed: \
+            error sending request for url (http://127.0.0.1:0/): \
+            error sending request for url (http://127.0.0.1:0/)";
+        assert!(
+            format!("{closed:#}").starts_with(closed_prefix),
+            "{closed:#}"
+        );
 
         let mined_revert_text = format!("transaction reverted on-chain: {STUB_TX_HASH}");
         let cases = [
@@ -1333,17 +1378,21 @@ mod tests {
                 RetryDecision::HardFailure,
             ),
             (
-                HttpEvmTransport
-                    .send_transaction(stub_send_request(
-                        &format!("http://127.0.0.1:{closed_port}"),
-                        421614,
-                        None,
-                        None,
-                    ))
-                    .expect_err("closed port must fail"),
-                vec!["eth_sendRawTransaction failed", "connection refused"],
+                send(&history_fails),
+                vec!["error code 429: rate limited"],
                 RetryDecision::Retryable,
             ),
+            (
+                send(&no_block),
+                vec!["eth_sendRawTransaction failed: Latest block not found"],
+                RetryDecision::HardFailure,
+            ),
+            (
+                send(&no_base_fee),
+                vec!["eth_sendRawTransaction failed: EIP-1559 not activated"],
+                RetryDecision::HardFailure,
+            ),
+            (closed, vec!["connection refused"], RetryDecision::Retryable),
         ];
         for (err, needles, decision) in cases {
             let text = format!("{:#}", err);
@@ -1353,6 +1402,212 @@ mod tests {
                     "{text:?} lacks {needle:?}"
                 );
             }
+            assert_eq!(classify_retry_decision(&text), decision, "{text}");
+        }
+    }
+
+    #[test]
+    fn http_transport_sends_alloy_request_envelopes() {
+        let stub = RpcStub::start(node_answer);
+        HttpEvmTransport
+            .send_transaction(stub_send_request(&stub.url, 56, None, None))
+            .expect("send tx");
+        let from = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
+        assert_eq!(
+            stub.bodies()[..2],
+            [
+                format!(
+                    r#"{{"method":"eth_getTransactionCount","params":["{from}","latest"],"id":0,"jsonrpc":"2.0"}}"#
+                ),
+                r#"{"method":"eth_gasPrice","params":null,"id":1,"jsonrpc":"2.0"}"#.to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn http_transport_keeps_alloy_error_text() {
+        fn reply_once(status: u16, body: &'static str) -> anyhow::Error {
+            let server = tiny_http::Server::http("127.0.0.1:0").expect("bind rpc stub");
+            let port = server.server_addr().to_ip().expect("stub address").port();
+            let thread = thread::spawn(move || {
+                let request = server.recv().expect("stub request");
+                let response = tiny_http::Response::from_string(body).with_status_code(status);
+                request.respond(response).expect("stub response");
+            });
+            let err = HttpEvmTransport
+                .send_transaction(stub_send_request(
+                    &format!("http://127.0.0.1:{port}"),
+                    421614,
+                    None,
+                    None,
+                ))
+                .expect_err("send must fail");
+            thread.join().expect("stub thread");
+            err
+        }
+        let bad_input = |edit: fn(&mut SendTxRequest)| {
+            let mut request = stub_send_request("http://127.0.0.1:1", 421614, None, None);
+            edit(&mut request);
+            HttpEvmTransport
+                .send_transaction(request)
+                .expect_err("send must fail")
+        };
+        let failed = |text: &str| format!("eth_sendRawTransaction failed: {text}");
+        let resp = |text: &str| failed(&format!("server returned an error response: {text}"));
+        let twice = |text: &str| failed(&format!("{text}: {text}"));
+        let deser =
+            |err: &str, body: &str| failed(&format!("deserialization error: {err}\n{body}: {err}"));
+        let reply = |status: u16, body: &'static str| (reply_once(status, body), body);
+        let hard = RetryDecision::HardFailure;
+
+        let (missing, missing_body) = reply(200, r#"{"jsonrpc":"2.0","id":0}"#);
+        let (duplicate, duplicate_body) = reply(
+            200,
+            r#"{"jsonrpc":"2.0","id":0,"result":"0x1","result":"0x2"}"#,
+        );
+        let (both, both_body) = reply(
+            200,
+            r#"{"jsonrpc":"2.0","id":0,"result":"0x1","error":{"code":1,"message":"x"}}"#,
+        );
+        let (null_error, null_error_body) = reply(
+            200,
+            r#"{"jsonrpc":"2.0","id":0,"result":"0x1","error":null}"#,
+        );
+        let (bad_id, bad_id_body) = reply(200, r#"{"jsonrpc":"2.0","id":true,"result":"0x1"}"#);
+        let (not_json, not_json_body) = reply(200, "not json");
+        let u64_hex = "a 8 byte hex string at line 1 column 4";
+        let cases = vec![
+            (
+                reply_once(200, r#"{"code": 429, "message": "slow down"}"#),
+                resp("error code 429: slow down"),
+                RetryDecision::Retryable,
+            ),
+            (
+                reply_once(
+                    200,
+                    r#"{"jsonrpc":"2.0","id":0,"error":{"code":3,"message":"execution reverted","data": "0x08c379a0"}}"#,
+                ),
+                resp(r#"error code 3: execution reverted, data: "0x08c379a0""#),
+                hard,
+            ),
+            (
+                reply_once(
+                    200,
+                    r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32005,"message":"limit","data":null}}"#,
+                ),
+                resp("error code -32005: limit, data: null"),
+                hard,
+            ),
+            (
+                missing,
+                deser("missing field `result or error` at line 1 column 24", missing_body),
+                hard,
+            ),
+            (
+                duplicate,
+                deser("duplicate field `result` at line 1 column 47", duplicate_body),
+                hard,
+            ),
+            (
+                both,
+                deser("result and error are mutually exclusive at line 1 column 72", both_body),
+                hard,
+            ),
+            (
+                null_error,
+                deser(
+                    "invalid type: null, expected a JSON-RPC 2.0 error object at line 1 column 51",
+                    null_error_body,
+                ),
+                hard,
+            ),
+            (
+                bad_id,
+                deser(
+                    "invalid type: boolean `true`, expected a string, a number, or null at line 1 column 26",
+                    bad_id_body,
+                ),
+                hard,
+            ),
+            (
+                reply_once(200, r#"{"jsonrpc":"2.0","id":0,"result":null}"#),
+                deser(&format!("invalid type: null, expected {u64_hex}"), "null"),
+                hard,
+            ),
+            (
+                reply_once(200, r#"{"jsonrpc":"2.0","id":0,"result": "zz"}"#),
+                deser(
+                    &format!(r#"invalid value: string "zz", expected {u64_hex}"#),
+                    r#""zz""#,
+                ),
+                hard,
+            ),
+            (
+                reply_once(
+                    200,
+                    r#"{"jsonrpc":"2.0","id":0,"result":{"code": 429, "message": "slow"}}"#,
+                ),
+                resp("error code 429: slow"),
+                RetryDecision::Retryable,
+            ),
+            (
+                reply_once(
+                    200,
+                    r#"{"jsonrpc":"2.0","id":null,"error":{"code": 429, "message": "slow"}}"#,
+                ),
+                resp("error code 429: slow"),
+                RetryDecision::Retryable,
+            ),
+            (
+                reply_once(200, "[]"),
+                twice("received batch response from single request"),
+                hard,
+            ),
+            (
+                not_json,
+                deser("expected ident at line 1 column 2", not_json_body),
+                hard,
+            ),
+            (
+                reply_once(429, "busy"),
+                twice("HTTP error 429 with body: busy"),
+                RetryDecision::Retryable,
+            ),
+            (
+                reply_once(503, ""),
+                twice("HTTP error 503 with empty body"),
+                RetryDecision::Retryable,
+            ),
+            (
+                bad_input(|r| r.rpc_url = "not a url".to_string()),
+                "failed to create EVM provider: relative URL without a base".to_string(),
+                hard,
+            ),
+            (
+                bad_input(|r| r.private_key = "0x01".to_string()),
+                "invalid RELAYER_PRIVATE_KEY format: invalid string length".to_string(),
+                hard,
+            ),
+            (
+                bad_input(|r| r.private_key = format!("0x{}", "zz".repeat(32))),
+                "invalid RELAYER_PRIVATE_KEY format: invalid character 'z' at position 0"
+                    .to_string(),
+                hard,
+            ),
+            (
+                bad_input(|r| r.private_key = format!("0x{}", "00".repeat(32))),
+                "invalid RELAYER_PRIVATE_KEY format: signature error".to_string(),
+                hard,
+            ),
+            (
+                bad_input(|r| r.relay_contract_address = "0x12".to_string()),
+                "invalid RELAY_CONTRACT_ADDRESS: invalid string length".to_string(),
+                hard,
+            ),
+        ];
+        for (err, expected, decision) in cases {
+            let text = format!("{:#}", err);
+            assert_eq!(text, expected);
             assert_eq!(classify_retry_decision(&text), decision, "{text}");
         }
     }

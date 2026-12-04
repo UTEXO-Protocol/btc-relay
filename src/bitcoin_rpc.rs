@@ -186,7 +186,7 @@ impl BitcoinRpcClient for HttpBitcoinRpcClient {
             .as_str()
             .context("getblockheader returned no chainwork")?;
         Ok(chainwork
-            .parse::<alloy::primitives::B256>()
+            .parse::<alloy_primitives::B256>()
             .context("getblockheader returned invalid chainwork")?
             .0)
     }

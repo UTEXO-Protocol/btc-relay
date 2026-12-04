@@ -68,7 +68,7 @@ pub trait BtcRelaySubmitter {
 
     /// Commitment the relay stores for a 160-byte stored header, in the format of `relay_commit_hash`.
     fn stored_header_commitment(&self, stored_header: &[u8]) -> String {
-        alloy::primitives::keccak256(stored_header).to_string()
+        alloy_primitives::keccak256(stored_header).to_string()
     }
 
     /// Optional capability: relayer wallet address used for sending txs.
@@ -79,7 +79,7 @@ pub trait BtcRelaySubmitter {
 
     /// Optional capability: relayer wallet balance in wei.
     /// Backends that do not manage a wallet can keep the default "unsupported" behavior.
-    fn relayer_wallet_balance_wei(&self) -> Result<alloy::primitives::U256> {
+    fn relayer_wallet_balance_wei(&self) -> Result<alloy_primitives::U256> {
         anyhow::bail!("relayer wallet balance not supported by this submitter")
     }
 }
