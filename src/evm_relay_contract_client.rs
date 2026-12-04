@@ -1419,7 +1419,7 @@ mod tests {
                 format!(
                     r#"{{"method":"eth_getTransactionCount","params":["{from}","latest"],"id":0,"jsonrpc":"2.0"}}"#
                 ),
-                r#"{"method":"eth_gasPrice","params":null,"id":1,"jsonrpc":"2.0"}"#.to_string(),
+                r#"{"method":"eth_gasPrice","id":1,"jsonrpc":"2.0"}"#.to_string(),
             ]
         );
     }

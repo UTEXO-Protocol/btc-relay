@@ -1,7 +1,8 @@
 // Copyright (C) 2026 Utexo.
 // See LICENSE for copying information.
 
-//! JSON-RPC over HTTP with the request format, reply rules and error text of alloy 2.0.1.
+//! JSON-RPC over HTTP with the request format, reply rules and error text of alloy 2.0.1,
+//! except that a call without params omits the field: JSON-RPC 2.0 allows no `null` params.
 
 use anyhow::anyhow;
 use serde::de::{self, DeserializeOwned, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -13,9 +14,15 @@ use std::fmt;
 #[derive(Serialize)]
 struct Request<'a> {
     method: &'a str,
+    #[serde(skip_serializing_if = "no_params")]
     params: &'a Value,
     id: u64,
     jsonrpc: &'static str,
+}
+
+/// JSON-RPC 2.0: params are an array or an object, or absent.
+fn no_params(params: &&Value) -> bool {
+    params.is_null()
 }
 
 struct ErrorPayload {
