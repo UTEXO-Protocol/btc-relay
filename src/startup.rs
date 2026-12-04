@@ -46,7 +46,7 @@ trait StartupEvmRelayClient {
     fn relay_tip_height(&self) -> Result<u64>;
     fn relay_commit_hash(&self, height: u64) -> Result<String>;
     fn relayer_wallet_address(&self) -> Result<String>;
-    fn relayer_wallet_balance_wei(&self) -> Result<alloy::primitives::U256>;
+    fn relayer_wallet_balance_wei(&self) -> Result<alloy_primitives::U256>;
 }
 
 impl StartupEvmRelayClient for EvmRelayContractClient {
@@ -62,7 +62,7 @@ impl StartupEvmRelayClient for EvmRelayContractClient {
         EvmRelayContractClient::relayer_wallet_address(self)
     }
 
-    fn relayer_wallet_balance_wei(&self) -> Result<alloy::primitives::U256> {
+    fn relayer_wallet_balance_wei(&self) -> Result<alloy_primitives::U256> {
         EvmRelayContractClient::relayer_wallet_balance_wei(self)
     }
 }
@@ -262,7 +262,7 @@ mod tests {
         commit_hash: String,
         commit_height_requests: RefCell<Vec<u64>>,
         wallet_address: String,
-        wallet_balance_wei: alloy::primitives::U256,
+        wallet_balance_wei: alloy_primitives::U256,
     }
 
     impl StartupEvmRelayClient for FakeEvmClient {
@@ -279,7 +279,7 @@ mod tests {
             Ok(self.wallet_address.clone())
         }
 
-        fn relayer_wallet_balance_wei(&self) -> Result<alloy::primitives::U256> {
+        fn relayer_wallet_balance_wei(&self) -> Result<alloy_primitives::U256> {
             Ok(self.wallet_balance_wei)
         }
     }
@@ -368,7 +368,7 @@ mod tests {
             commit_hash: "0x00".to_string(),
             commit_height_requests: RefCell::new(Vec::new()),
             wallet_address: "0x1111111111111111111111111111111111111111".to_string(),
-            wallet_balance_wei: alloy::primitives::U256::from(1_u64),
+            wallet_balance_wei: alloy_primitives::U256::from(1_u64),
         };
         run_evm_relay_read_check_with_client(&evm).expect("evm read check");
         assert_eq!(&*evm.commit_height_requests.borrow(), &[77]);
@@ -411,8 +411,8 @@ mod tests {
             fn relayer_wallet_address(&self) -> Result<String> {
                 Ok("0x1111111111111111111111111111111111111111".to_string())
             }
-            fn relayer_wallet_balance_wei(&self) -> Result<alloy::primitives::U256> {
-                Ok(alloy::primitives::U256::from(1_u64))
+            fn relayer_wallet_balance_wei(&self) -> Result<alloy_primitives::U256> {
+                Ok(alloy_primitives::U256::from(1_u64))
             }
         }
 
@@ -497,8 +497,8 @@ mod tests {
             fn relayer_wallet_address(&self) -> Result<String> {
                 Ok("0x1111111111111111111111111111111111111111".to_string())
             }
-            fn relayer_wallet_balance_wei(&self) -> Result<alloy::primitives::U256> {
-                Ok(alloy::primitives::U256::from(1_u64))
+            fn relayer_wallet_balance_wei(&self) -> Result<alloy_primitives::U256> {
+                Ok(alloy_primitives::U256::from(1_u64))
             }
         }
         let err = run_evm_relay_read_check_with_client(&FailingTipHeight)

@@ -52,7 +52,7 @@ pub enum SyncResult {
 
 /// Retry vs abort is decided by substring heuristics on the error string (RPC errors are not typed consistently).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetryDecision {
+pub(crate) enum RetryDecision {
     Retryable,
     HardFailure,
 }
@@ -758,7 +758,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 /// Maps error text to retry vs fatal; keep markers aligned with real RPC failure strings you see in production.
 /// The text carries block heights and hashes from error context, so markers must not be bare numbers:
 /// `"429"` once matched height 156429 and turned a contract revert into an endless retry.
-fn classify_retry_decision(err_message: &str) -> RetryDecision {
+pub(crate) fn classify_retry_decision(err_message: &str) -> RetryDecision {
     let msg = err_message.to_ascii_lowercase();
     // A revert is deterministic: the same payload reverts again. It must reach the reorg path.
     if msg.contains("execution reverted") || msg.contains("transaction reverted") {
@@ -775,6 +775,10 @@ fn classify_retry_decision(err_message: &str) -> RetryDecision {
         "service unavailable",
         "code: 429",
         "\"code\":429",
+        // alloy: an RPC error response, and an HTTP status error.
+        "error code 429",
+        "http error 429",
+        "http error 503",
         "network",
         "broken pipe",
     ];
@@ -1062,7 +1066,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_classification_treats_revert_as_hard_failure_whatever_the_height() {        
+    fn retry_classification_treats_revert_as_hard_failure_whatever_the_height() {
         let revert =
             "failed submit_header for range 156429..156436: failed to send header submission \
             transaction: eth_sendRawTransaction failed: (code: 3, message: execution reverted: \
@@ -1077,6 +1081,13 @@ mod tests {
             classify_retry_decision(
                 "header submission transaction failed confirmation step: \
                  transaction reverted on-chain: 0x429503"
+            ),
+            RetryDecision::HardFailure
+        );
+        assert_eq!(
+            classify_retry_decision(
+                "eth_sendRawTransaction failed: server returned an error response: \
+                 error code 3: execution reverted: submitMain: block commitment"
             ),
             RetryDecision::HardFailure
         );
@@ -1098,6 +1109,9 @@ mod tests {
             "bitcoin rpc http status 503 Service Unavailable for method getblockcount: null",
             "eth_call returned error: {\"code\":429,\"message\":\"exceeded compute units\"}",
             "eth_sendRawTransaction failed: (code: 429, message: rate limited, data: None)",
+            "eth_sendRawTransaction failed: server returned an error response: error code 429: rate limited",
+            "eth_sendRawTransaction failed: HTTP error 429 with body: Too Many Requests",
+            "eth_getTransactionCount failed: HTTP error 503 with empty body",
         ] {
             assert_eq!(
                 classify_retry_decision(message),
