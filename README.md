@@ -49,8 +49,10 @@ submission counter or overwrite its last-submitted checkpoint.
 
 Without matching contract progress, the sync loop follows a Bitcoin reorg if it finds one.
 Any other failure that is not temporary is logged, counted in `sync_poll_cycle_errors_total`
-and tried again on the next poll. The process ends when a second poll fails at the same
-contract tip, or when a poll cannot read the Bitcoin or contract tip at its start.
+and tried again on the next poll. The process ends when two polls in a row fail at the same
+height, when a poll cannot read the Bitcoin or contract tip at its start, or when it cannot
+read or write the state file. An RPC provider that returns old contract state for two polls
+can cause the first case.
 
 ## Module Responsibility Map (If You Need To Change X)
 

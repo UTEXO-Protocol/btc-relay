@@ -81,8 +81,11 @@ pub struct SyncLoopState {
     pub short_fork_limit: u64,
     /// `(bitcoin_tip, relay_tip)` of a reorg the relay did not follow. No submit until a tip changes.
     pub reorg_hold: Option<(u64, u64)>,
-    /// Relay tip of the last failed catch-up. A second failure at the same tip ends the process.
-    pub failed_tip: Option<u64>,
+    /// First height that could not be submitted and that the relay does not hold yet.
+    /// A second poll in a row that fails on it ends the process.
+    pub failed_height: Option<u64>,
+    /// Whether this poll submitted headers. A main batch and a reorg branch count as one poll.
+    pub submitted_this_poll: bool,
 }
 
 impl SyncLoopState {
@@ -95,8 +98,18 @@ impl SyncLoopState {
             live_lag_threshold,
             short_fork_limit: catchup_batch_size,
             reorg_hold: None,
-            failed_tip: None,
+            failed_height: None,
+            submitted_this_poll: false,
         }
+    }
+
+    /// Count headers that the relay accepted from this process, and the poll once.
+    fn record_submission(&mut self, headers: u64) {
+        if !self.submitted_this_poll {
+            metrics::inc_sync_poll_progressed();
+            self.submitted_this_poll = true;
+        }
+        metrics::add_sync_headers_submitted(headers);
     }
 }
 
@@ -170,6 +183,8 @@ fn run_poll_cycle(
     state_store: &JsonFileStateStore,
 ) -> Result<SyncResult> {
     loop_state.state = SyncEngineState::Active;
+    loop_state.submitted_this_poll = false;
+    let last_failed_height = loop_state.failed_height.take();
 
     // Two truth sources each cycle: Bitcoin tip and relay tip. Everything else derives from this diff.
     let bitcoin_tip = bitcoin.get_block_count()?;
@@ -218,6 +233,10 @@ fn run_poll_cycle(
     ) {
         Ok(progress) => progress,
         Err(err) => {
+            // No failed height: the relay holds the headers, but the checkpoint could not be saved.
+            if loop_state.failed_height.is_none() {
+                return Err(err);
+            }
             let result = follow_reorg(
                 bitcoin,
                 submitter,
@@ -227,10 +246,11 @@ fn run_poll_cycle(
                 state_store,
             );
             // A lost race can fail before the reads show the winner's block, so the next poll decides.
-            if let Err(err) = &result {
-                if loop_state.failed_tip.replace(relay_tip) != Some(relay_tip) {
+            if let (Err(err), Some(height)) = (&result, loop_state.failed_height.take()) {
+                if last_failed_height != Some(height) {
+                    loop_state.failed_height = Some(height);
                     metrics::inc_sync_poll_cycle_error();
-                    warn!(relay_tip, reason = %format!("{:#}", err), "catch-up failed; trying once more on the next poll");
+                    warn!(failed_height = height, reason = %format!("{:#}", err), "catch-up failed; trying once more on the next poll");
                     return Ok(SyncResult::TemporaryFailure);
                 }
             }
@@ -245,9 +265,6 @@ fn run_poll_cycle(
         lag,
         "relay behind bitcoin tip: catch-up cycle finished"
     );
-    metrics::inc_sync_poll_progressed();
-    metrics::add_sync_headers_submitted(progress.submitted);
-    metrics::add_sync_retries(progress.retries);
     Ok(SyncResult::Progressed)
 }
 
@@ -264,6 +281,17 @@ fn follow_reorg(
     let top = relay_tip.min(bitcoin_tip);
     let fork_point = find_fork_point(bitcoin, submitter, top)?;
     if fork_point == Some(top) {
+        // No reorg. The relay may show the failed height only now, after a lost race.
+        if let Some(height) = loop_state.failed_height.filter(|height| *height <= top) {
+            info!(
+                from_height = height,
+                accepted_height = top,
+                relay_tip,
+                "relay already accepted matching headers; resuming from contract progress"
+            );
+            loop_state.state = SyncEngineState::Active;
+            return Ok(SyncResult::Progressed);
+        }
         return Err(main_err);
     }
     let result = match fork_point {
@@ -281,15 +309,15 @@ fn follow_reorg(
     };
     match result {
         Ok(()) => {
+            loop_state.failed_height = None;
             info!(
                 ?fork_point,
                 relay_tip, bitcoin_tip, "relay moved to the node branch"
             );
             let state = RelayProgressState::new(bitcoin_tip, bitcoin.get_block_hash(bitcoin_tip)?);
             state_store.save(&state)?;
-            metrics::inc_sync_poll_progressed();
             if let Some(fork_point) = fork_point {
-                metrics::add_sync_headers_submitted(bitcoin_tip.saturating_sub(fork_point));
+                loop_state.record_submission(bitcoin_tip.saturating_sub(fork_point));
             }
             metrics::set_tip_gauges(bitcoin_tip, bitcoin_tip, 0);
             Ok(SyncResult::Progressed)
@@ -438,6 +466,7 @@ fn process_catchup_range(
                     let batch_submitted =
                         end_height.saturating_sub(current_height).saturating_add(1);
                     submitted = submitted.saturating_add(batch_submitted);
+                    loop_state.record_submission(batch_submitted);
                     // Save immediately after a confirmed submission so operator state tracks on-chain progress.
                     let state = RelayProgressState::new(end_height, end_block_hash);
                     state_store.save(&state).with_context(|| {
@@ -464,6 +493,7 @@ fn process_catchup_range(
                             let delay_secs = backoff_delay_secs(attempt);
                             loop_state.state = SyncEngineState::RetryBackoff;
                             retries = retries.saturating_add(1);
+                            metrics::add_sync_retries(1);
                             warn!(
                                 mode,
                                 from_height = current_height,
@@ -477,35 +507,26 @@ fn process_catchup_range(
                             continue;
                         }
                         RetryDecision::HardFailure => {
+                            loop_state.state = SyncEngineState::Error;
+                            loop_state.failed_height = Some(current_height);
+                            // A lost race is a revert. Any other reason needs the operator.
+                            if is_revert(&message) {
+                                info!(from_height = current_height, to_height = batch_end, attempt, reason = %message, "submission rejected; checking contract progress");
+                            } else {
+                                warn!(from_height = current_height, to_height = batch_end, attempt, reason = %message, "submission failed; checking contract progress");
+                            }
                             let relay_tip = submitter.relay_tip_height()?;
                             let accepted_height = relay_tip.min(to_height);
                             if accepted_height >= current_height
                                 && relay_holds_node_block(bitcoin, submitter, accepted_height)?
                                     == Some(true)
                             {
-                                // A lost race is normal. Any other reason needs the operator.
-                                if is_revert(&message) {
-                                    info!(
-                                        from_height = current_height,
-                                        accepted_height,
-                                        relay_tip,
-                                        reason = %message,
-                                        "relay already accepted matching headers; resuming from contract progress"
-                                    );
-                                } else {
-                                    warn!(
-                                        from_height = current_height,
-                                        accepted_height,
-                                        relay_tip,
-                                        reason = %message,
-                                        "submission failed but the relay holds matching headers; resuming from contract progress"
-                                    );
-                                }
+                                info!(from_height = current_height, accepted_height, relay_tip, "relay already accepted matching headers; resuming from contract progress");
+                                loop_state.failed_height = None;
                                 current_height = accepted_height.saturating_add(1);
                                 loop_state.state = SyncEngineState::Active;
                                 break;
                             }
-                            loop_state.state = SyncEngineState::Error;
                             return Err(err).with_context(|| {
                                 format!(
                                     "hard failure while processing range {}..={} after {} attempt(s)",
@@ -1657,9 +1678,25 @@ mod tests {
     }
 
     #[test]
-    fn lost_race_the_reads_do_not_show_yet_waits_for_the_next_poll() {
-        // The recheck after the rejection reads an old tip, or fails once.
-        for recheck in [Ok(110), Err(anyhow::anyhow!("eth_call transport failed"))] {
+    fn lost_race_keeps_sync_running_while_the_reads_are_old() {
+        use SyncResult::{Progressed, TemporaryFailure, UpToDate};
+        let old = || Ok(110);
+        let failed = || Err(anyhow::anyhow!("eth_call transport failed"));
+        // Tip reads of a failed poll: start, recheck, reorg check. Later reads show the winner's block.
+        for (reads, results) in [
+            (vec![old()], [Progressed, UpToDate]),
+            (vec![old(), old()], [Progressed, UpToDate]),
+            (vec![old(), failed()], [Progressed, UpToDate]),
+            (vec![old(), old(), old()], [TemporaryFailure, UpToDate]),
+            (
+                vec![old(), old(), old(), old(), old()],
+                [TemporaryFailure, Progressed],
+            ),
+            (
+                vec![old(), failed(), failed(), old(), failed()],
+                [TemporaryFailure, Progressed],
+            ),
+        ] {
             let node = BranchNode {
                 tip: Cell::new(111),
                 fork_from: u64::MAX,
@@ -1667,21 +1704,54 @@ mod tests {
             let relay = BranchRelay::new(110, false);
             *relay.competing_chain.borrow_mut() =
                 Some(BranchRelay::new(111, false).main.into_inner());
-            relay.tip_reads.borrow_mut().extend([Ok(110), recheck]);
+            relay.tip_reads.borrow_mut().extend(reads);
             let mut state = SyncLoopState::new(0, 4, 2);
-
-            let result = poll_with(&node, &relay, &mut state);
-            assert!(
-                matches!(result, Ok(SyncResult::TemporaryFailure)),
-                "{result:?}"
-            );
-            let result = poll_with(&node, &relay, &mut state);
-            assert!(matches!(result, Ok(SyncResult::UpToDate)), "{result:?}");
+            for expected in results {
+                assert_eq!(poll_with(&node, &relay, &mut state).unwrap(), expected);
+                assert!(!state.submitted_this_poll);
+                let failed = state.state == SyncEngineState::Error;
+                assert_eq!(failed, expected == TemporaryFailure);
+            }
+            // Only a poll that submits a header itself counts as progress.
+            node.tip.set(112);
+            for (expected, submitted) in [(Progressed, true), (UpToDate, false)] {
+                assert_eq!(poll_with(&node, &relay, &mut state).unwrap(), expected);
+                assert_eq!(state.submitted_this_poll, submitted);
+            }
         }
     }
 
     #[test]
-    fn second_failure_at_one_relay_tip_ends_the_process() {
+    fn lost_races_at_two_heights_keep_sync_running() {
+        let node = BranchNode {
+            tip: Cell::new(111),
+            fork_from: u64::MAX,
+        };
+        let relay = BranchRelay::new(110, false);
+        let mut state = SyncLoopState::new(0, 4, 2);
+        // The second poll starts from the old tip, verifies block 111, then loses the race for block 112.
+        for (tip, reads) in [(111, vec![110, 110, 110]), (112, vec![110, 111, 111, 111])] {
+            node.tip.set(tip);
+            *relay.competing_chain.borrow_mut() =
+                Some(BranchRelay::new(tip, false).main.into_inner());
+            relay
+                .tip_reads
+                .borrow_mut()
+                .extend(reads.into_iter().map(Ok));
+            assert_eq!(
+                poll_with(&node, &relay, &mut state).unwrap(),
+                SyncResult::TemporaryFailure
+            );
+        }
+        assert_eq!(
+            poll_with(&node, &relay, &mut state).unwrap(),
+            SyncResult::UpToDate
+        );
+    }
+
+    #[test]
+    fn second_failure_in_a_row_at_one_height_ends_the_process() {
+        use SyncResult::{TemporaryFailure, UpToDate};
         let node = BranchNode {
             tip: Cell::new(112),
             fork_from: u64::MAX,
@@ -1690,17 +1760,56 @@ mod tests {
         relay.submit_error.set(Some("insufficient funds for gas"));
         let mut state = SyncLoopState::new(0, 4, 2);
 
-        // Another relayer moves the tip between the polls, so each failure is the first at its tip.
-        for tip in [110, 111] {
-            *relay.main.borrow_mut() = BranchRelay::new(tip, false).main.into_inner();
-            let result = poll_with(&node, &relay, &mut state);
-            assert!(
-                matches!(result, Ok(SyncResult::TemporaryFailure)),
-                "{result:?}"
-            );
+        // Another relayer moves the relay tip. A poll without a failure starts the count again.
+        for (bitcoin_tip, relay_tip, expected) in [
+            (112, 110, TemporaryFailure),
+            (112, 111, TemporaryFailure),
+            (111, 111, UpToDate),
+            (112, 111, TemporaryFailure),
+        ] {
+            node.tip.set(bitcoin_tip);
+            *relay.main.borrow_mut() = BranchRelay::new(relay_tip, false).main.into_inner();
+            assert_eq!(poll_with(&node, &relay, &mut state).unwrap(), expected);
         }
-        let err = poll_with(&node, &relay, &mut state).expect_err("same tip fails again");
+        let err = poll_with(&node, &relay, &mut state).expect_err("same height fails again");
         assert!(format!("{err:#}").contains("insufficient funds"));
+    }
+
+    #[test]
+    fn failed_checkpoint_write_ends_the_process() {
+        // Headers on the main chain, after a lost race, and on the node branch after a reorg.
+        for (tip, fork_from, competing_tip) in [
+            (111, u64::MAX, None),
+            (112, u64::MAX, Some(111)),
+            (111, 110, None),
+        ] {
+            let node = BranchNode {
+                tip: Cell::new(tip),
+                fork_from,
+            };
+            let relay = BranchRelay::new(110, false);
+            *relay.competing_chain.borrow_mut() =
+                competing_tip.map(|tip| BranchRelay::new(tip, false).main.into_inner());
+            if fork_from == u64::MAX && competing_tip.is_none() {
+                // A tip read that fails after the write must not replace the reason.
+                let failed = Err(anyhow::anyhow!("eth_call transport failed"));
+                relay.tip_reads.borrow_mut().extend([Ok(110), failed]);
+            }
+            let mut state = SyncLoopState::new(0, 4, 2);
+            let path = env::temp_dir().join(format!(
+                "btc-relay-blocked-checkpoint-{}-{tip}-{fork_from}.json",
+                std::process::id()
+            ));
+            // A directory in place of the temporary file blocks the write.
+            let blocked = path.with_extension("tmp");
+            fs::create_dir_all(&blocked).unwrap();
+            let store = JsonFileStateStore::new(&path);
+            let result = run_poll_cycle(&node, &relay, SyncTrigger::PollTick, &mut state, &store);
+            fs::remove_dir(&blocked).unwrap();
+            let err = result.expect_err("a later poll would not save the checkpoint");
+            assert!(format!("{err:#}").contains("failed writing temp state file"));
+            assert_eq!(relay.main.borrow().len() as u64 - 1, tip);
+        }
     }
 
     fn poll_with(
