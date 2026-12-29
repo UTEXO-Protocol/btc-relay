@@ -42,6 +42,12 @@ Each module has a clear role (see `//!` headers in source). Not full onion archi
    - persist local checkpoint
    - retry temporary failures with exponential backoff
 
+If a submission is rejected after another relayer advances the contract, the sync loop
+checks that the accepted header matches the Bitcoin node and continues from the first
+missing height. Headers submitted by another relayer do not increment this process's
+submission counter or overwrite its last-submitted checkpoint. Errors without matching
+contract progress retain the existing failure and reorg handling.
+
 ## Module Responsibility Map (If You Need To Change X)
 
 - **Config/env vars**: `src/configs.rs`, `.env.example`

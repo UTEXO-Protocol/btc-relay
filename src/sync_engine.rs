@@ -465,6 +465,23 @@ fn process_catchup_range(
                             continue;
                         }
                         RetryDecision::HardFailure => {
+                            let relay_tip = submitter.relay_tip_height()?;
+                            let accepted_height = relay_tip.min(to_height);
+                            if accepted_height >= current_height
+                                && relay_holds_node_block(bitcoin, submitter, accepted_height)?
+                                    == Some(true)
+                            {
+                                info!(
+                                    from_height = current_height,
+                                    accepted_height,
+                                    relay_tip,
+                                    reason = %message,
+                                    "relay already accepted matching headers; resuming from contract progress"
+                                );
+                                current_height = accepted_height.saturating_add(1);
+                                loop_state.state = SyncEngineState::Active;
+                                break;
+                            }
                             loop_state.state = SyncEngineState::Error;
                             return Err(err).with_context(|| {
                                 format!(
@@ -760,7 +777,7 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 /// `"429"` once matched height 156429 and turned a contract revert into an endless retry.
 pub(crate) fn classify_retry_decision(err_message: &str) -> RetryDecision {
     let msg = err_message.to_ascii_lowercase();
-    // A revert is deterministic: the same payload reverts again. It must reach the reorg path.
+    // Recheck contract progress or follow a reorg instead of retrying an unchanged reverted payload.
     if msg.contains("execution reverted") || msg.contains("transaction reverted") {
         return RetryDecision::HardFailure;
     }
@@ -1398,6 +1415,7 @@ mod tests {
         forks: RefCell<HashMap<u64, Vec<String>>>,
         calls: RefCell<Vec<String>>,
         lighter: bool,
+        competing_chain: RefCell<Option<Vec<String>>>,
     }
 
     impl BranchRelay {
@@ -1416,6 +1434,7 @@ mod tests {
                 forks: RefCell::new(HashMap::new()),
                 calls: RefCell::new(Vec::new()),
                 lighter,
+                competing_chain: RefCell::new(None),
             }
         }
 
@@ -1456,6 +1475,9 @@ mod tests {
                 .unwrap_or_else(|| format!("0x{}", "0".repeat(64))))
         }
         fn submit_header(&self, header_hex: &str) -> Result<String> {
+            if let Some(chain) = self.competing_chain.borrow_mut().take() {
+                *self.main.borrow_mut() = chain;
+            }
             let mut chain = self.main.borrow().clone();
             let result = Self::extend(&mut chain, header_hex).and_then(|r| {
                 if r.0 + 1 != self.main.borrow().len() as u64 {
@@ -1509,6 +1531,91 @@ mod tests {
     fn poll(node: &BranchNode, relay: &BranchRelay, batch: u64) -> Result<SyncResult> {
         let mut loop_state = SyncLoopState::new(0, batch, 0);
         poll_with(node, relay, &mut loop_state)
+    }
+
+    #[test]
+    fn duplicate_submission_resumes_from_verified_contract_progress() {
+        for (tip, competing_tip, expected_calls, submitted) in [
+            (
+                111,
+                111,
+                vec!["main execution reverted: block commitment"],
+                0,
+            ),
+            (
+                115,
+                112,
+                vec!["main execution reverted: block commitment", "main 112..115"],
+                3,
+            ),
+            (
+                115,
+                120,
+                vec!["main execution reverted: block commitment"],
+                0,
+            ),
+        ] {
+            let node = BranchNode {
+                tip: Cell::new(tip),
+                fork_from: u64::MAX,
+            };
+            let relay = BranchRelay::new(110, false);
+            *relay.competing_chain.borrow_mut() =
+                Some(BranchRelay::new(competing_tip, false).main.into_inner());
+            let store = test_state_store();
+            let mut state = SyncLoopState::new(0, 4, 2);
+
+            let progress = process_catchup_range(&node, &relay, 111, tip, &mut state, &store)
+                .expect("another relayer's matching headers should not stop sync");
+            assert_eq!(*relay.calls.borrow(), expected_calls);
+            assert_eq!(progress.submitted, submitted);
+            assert_eq!(progress.retries, 0);
+            if submitted == 0 {
+                assert!(store.load().unwrap().is_none());
+            } else {
+                let saved = store.load().unwrap().unwrap();
+                assert_eq!(saved.last_submitted_height, tip);
+                assert_eq!(saved.last_submitted_hash, node.get_block_hash(tip).unwrap());
+            }
+
+            // The next poll uses the same process and continues past the competing writer.
+            let next = tip.max(competing_tip) + 1;
+            node.tip.set(next);
+            relay.calls.borrow_mut().clear();
+            let result = run_poll_cycle(&node, &relay, SyncTrigger::PollTick, &mut state, &store);
+            assert!(matches!(result, Ok(SyncResult::Progressed)), "{result:?}");
+            assert_eq!(
+                *relay.calls.borrow(),
+                [format!("main {}..{next}", next - 1)]
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_recovery_requires_matching_contract_progress() {
+        for (competing_tip, fork_from, missing_commitment) in
+            [(110, 110, false), (112, 111, false), (112, u64::MAX, true)]
+        {
+            let node = BranchNode {
+                tip: Cell::new(115),
+                fork_from,
+            };
+            let relay = BranchRelay::new(110, false);
+            let mut chain = BranchRelay::new(competing_tip, false).main.into_inner();
+            if missing_commitment {
+                chain[competing_tip as usize].clear();
+            }
+            *relay.competing_chain.borrow_mut() = Some(chain);
+            let store = test_state_store();
+            let mut state = SyncLoopState::new(0, 4, 2);
+
+            let error = process_catchup_range(&node, &relay, 111, 115, &mut state, &store)
+                .expect_err("unverified progress must not hide the submission failure");
+            assert!(format!("{error:#}").contains("execution reverted: block commitment"));
+            assert!(store.load().unwrap().is_none());
+            assert_eq!(state.state, SyncEngineState::Error);
+            assert_eq!(relay.calls.borrow().len(), 1);
+        }
     }
 
     fn poll_with(
